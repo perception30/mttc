@@ -28,6 +28,7 @@ export function activate(context: vscode.ExtensionContext) {
 class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 	private _view?: vscode.WebviewView;
 	private _encoding: any;
+	private readonly _expandedGroups = new Set<string>();
 
 	constructor() {
 		// Initialize tiktoken with cl100k_base encoding (used by GPT-4, GPT-3.5-turbo)
@@ -48,9 +49,23 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 		webviewView.webview.html = this.getWebviewContent();
 
 		// Handle messages from the webview
-		webviewView.webview.onDidReceiveMessage(async (message) => {
-			if (message.command === 'refresh') {
-				webviewView.webview.html = this.getWebviewContent();
+		webviewView.webview.onDidReceiveMessage((message) => {
+			switch (message.command) {
+				case 'refresh':
+					webviewView.webview.html = this.getWebviewContent();
+					break;
+				case 'expand':
+					if (typeof message.key === 'string') {
+						this.expandGroup(webviewView, message.key);
+					}
+					break;
+				case 'collapse':
+					if (typeof message.key === 'string') {
+						this.collapseGroup(webviewView, message.key);
+					}
+					break;
+				default:
+					break;
 			}
 		});
 	}
@@ -64,8 +79,9 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 			serversHtml = '<p class="no-tools">No MCP servers or tools found.</p>';
 		} else {
 			for (const group of groups) {
+				const state = this._expandedGroups.has(group.key);
 				serversHtml += `
-					<div class="server ${group.classification}">
+					<div class="server ${group.classification}" data-group="${group.key}">
 						<div class="server-header">
 							<div>
 								<div class="server-name">📦 ${this.escapeHtml(group.label)}</div>
@@ -77,7 +93,7 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 							<span class="stat">🔧 ${group.tools.length} tool${group.tools.length !== 1 ? 's' : ''}</span>
 							<span class="stat">🎫 ${group.tokenCount.toLocaleString()} tokens</span>
 						</div>
-						${this.renderToolList(group)}
+						${this.renderToolList(group, state)}
 					</div>
 				`;
 			}
@@ -234,6 +250,18 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 					font-size: 12px;
 					color: var(--vscode-descriptionForeground);
 				}
+				.link-button {
+					background: none;
+					border: none;
+					color: var(--vscode-textLink-foreground);
+					cursor: pointer;
+					font-size: 12px;
+					padding: 0;
+					text-decoration: underline;
+				}
+				.link-button:focus {
+					outline: 1px solid var(--vscode-focusBorder);
+				}
 				.no-tools {
 					color: var(--vscode-descriptionForeground);
 					font-style: italic;
@@ -257,10 +285,40 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 			</div>
 			${serversHtml}
 			<script>
-				const vscode = acquireVsCodeApi();
-				function refresh() {
-					vscode.postMessage({ command: 'refresh' });
+			const vscode = acquireVsCodeApi();
+			function refresh() {
+				vscode.postMessage({ command: 'refresh' });
+			}
+			function toggleGroup(key, expanded) {
+				vscode.postMessage({ command: expanded ? 'collapse' : 'expand', key });
+			}
+			document.addEventListener('click', (event) => {
+				const target = event.target;
+				if (target && target instanceof HTMLElement && target.dataset.action === 'toggle-tools') {
+					const key = target.dataset.key;
+					if (key) {
+						const expanded = target.dataset.state === 'expanded';
+						toggleGroup(key, expanded);
+					}
 				}
+			});
+			window.addEventListener('message', (event) => {
+				const message = event.data;
+				if (!message || typeof message !== 'object') {
+					return;
+				}
+				if (message.command === 'updateTools') {
+					const section = document.querySelector('.server[data-group="' + message.key + '"]');
+					if (!section) {
+						return;
+					}
+					const list = section.querySelector('.tool-list');
+					if (!list) {
+						return;
+					}
+					list.innerHTML = message.html;
+				}
+			});
 			</script>
 		</body>
 		</html>`;
@@ -275,12 +333,13 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 			.replace(/'/g, "&#039;");
 	}
 
-	private renderToolList(group: ToolGroup): string {
+	private renderToolList(group: ToolGroup, expanded: boolean): string {
 		if (group.tools.length === 0) {
 			return '<div class="tool-list"><p class="no-tools">No tools registered.</p></div>';
 		}
 
-		const preview = group.tools.slice(0, 5).map(tool => `
+		const visibleTools = expanded ? group.tools : group.tools.slice(0, 5);
+		const preview = visibleTools.map(tool => `
 			<div class="tool-row">
 				<div>
 					<div class="tool-name">${this.escapeHtml(tool.shortName)}</div>
@@ -290,10 +349,20 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 			</div>
 		`).join('');
 
-		const remaining = group.tools.length - 5;
-		const footer = remaining > 0
-			? `<div class="tool-extra">+ ${remaining} more tool${remaining === 1 ? '' : 's'} available</div>`
-			: '';
+		const remaining = group.tools.length - visibleTools.length;
+		const footer = !expanded && remaining > 0
+			? `<div class="tool-extra">
+				<button class="link-button" data-action="toggle-tools" data-state="expanded" data-key="${group.key}">
+					+ ${remaining} more tool${remaining === 1 ? '' : 's'} available
+				</button>
+			</div>`
+			: expanded && group.tools.length > 5
+				? `<div class="tool-extra">
+					<button class="link-button" data-action="toggle-tools" data-state="collapsed" data-key="${group.key}">
+						Show less
+					</button>
+				</div>`
+				: '';
 
 		return `<div class="tool-list">${preview}${footer}</div>`;
 	}
@@ -326,7 +395,7 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 			const source = this.resolveToolSource(tool);
 			const enriched = this.enrichTool(tool);
 			const key = source.id.toLowerCase();
-			const entry = toolMap.get(key) ?? { ...source, tools: [], tokenCount: 0 };
+			const entry = toolMap.get(key) ?? { ...source, tools: [], tokenCount: 0, key };
 			entry.tools.push(enriched);
 			entry.tokenCount += enriched.tokenCount;
 			toolMap.set(key, entry);
@@ -345,6 +414,30 @@ class tokenCounteViewProvider implements vscode.WebviewViewProvider {
 				}
 				return a.label.localeCompare(b.label);
 			});
+	}
+
+	private expandGroup(view: vscode.WebviewView, key: string): void {
+		this._expandedGroups.add(key);
+		this.updateGroupSection(view, key);
+	}
+
+	private collapseGroup(view: vscode.WebviewView, key: string): void {
+		this._expandedGroups.delete(key);
+		this.updateGroupSection(view, key);
+	}
+
+	private updateGroupSection(view: vscode.WebviewView, key: string): void {
+		const group = this.getToolGroupByKey(key);
+		if (!group) {
+			return;
+		}
+		const expanded = this._expandedGroups.has(key);
+		const html = this.renderToolList(group, expanded);
+		view.webview.postMessage({ command: 'updateTools', key, html });
+	}
+
+	private getToolGroupByKey(key: string): ToolGroup | undefined {
+		return this.getToolGroups().find(group => group.key === key);
 	}
 
 	private enrichTool(tool: vscode.LanguageModelToolInformation): EnrichedTool {
@@ -492,6 +585,7 @@ type ToolGroupClassification = 'mcp' | 'extension' | 'builtin' | 'unknown';
 type ToolGroup = ToolGroupInfo & {
 	tools: EnrichedTool[];
 	tokenCount: number;
+	key: string;
 };
 
 type ToolGroupInfo = {
